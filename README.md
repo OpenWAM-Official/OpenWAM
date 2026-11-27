@@ -158,6 +158,9 @@ The script installs the upstream cosmos packages into the active environment and
 ### Run on Intel GPU (XPU)
 
 Inference (the policy server) also runs on Intel GPUs through PyTorch's XPU backend; it was tested on an Intel Arc Pro B60.
+The Wan video backbones compute timestep embeddings in float64 and RoPE in complex128, so the GPU must support FP64
+(the Arc Pro B60 reports it). The server checks this at start-up and stops
+with an error on a device that reports no FP64 support.
 Install the XPU build of PyTorch first, then OpenWAM:
 
 ```bash

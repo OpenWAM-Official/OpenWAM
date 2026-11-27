@@ -58,6 +58,20 @@ def _find_latest_checkpoint(ckpt_dir: str) -> str:
     return latest_path
 
 
+def _check_xpu_fp64(cfg: DictConfig, device: str) -> None:
+    """Fail early on an Intel GPU without FP64: Wan computes timestep embeddings in float64 and RoPE in complex128."""
+    vb_name = str(OmegaConf.select(cfg, "model.video_backbone.name", default=""))
+    dev = torch.device(device)
+    if dev.type != "xpu" or not vb_name.startswith("wan"):
+        return
+    props = torch.xpu.get_device_properties(dev)
+    if not props.has_fp64:
+        raise RuntimeError(
+            f"{props.name} ({device}) reports no FP64 support, which the Wan video backbone ({vb_name}) needs "
+            "for its timestep embeddings and RoPE. Use an Intel GPU with FP64, or --device cpu."
+        )
+
+
 def load_from_checkpoint_dir(
     ckpt_dir: str,
     device: str = "cuda",
@@ -87,6 +101,7 @@ def load_from_checkpoint_dir(
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"config.yaml not found in {ckpt_dir}")
     cfg = OmegaConf.load(config_path)
+    _check_xpu_fp64(cfg, device)
 
     # 2. Resolve checkpoint file
     if ckpt_name is not None:
