@@ -175,7 +175,9 @@ bash scripts/deploy.sh <ckpt_dir_path> --device xpu:0
 ```
 
 If the whole checkpoint does not fit on the card (an OpenWAM-α checkpoint on one Arc Pro B60, for example),
-keep the frozen umT5 text encoder on the CPU. Each prompt is encoded once and then cached:
+keep the frozen umT5 text encoder on the CPU. Repeated prompts reuse their embeddings while they stay in the
+prompt embedding cache (an LRU of `prompt_embed_cache.maxsize` entries, 32 by default); a prompt that was evicted, or
+every prompt when `prompt_embed_cache.enabled` is false, is encoded again on the CPU:
 
 ```bash
 bash scripts/deploy.sh <ckpt_dir_path> --device xpu:0 text_encoder_device=cpu
