@@ -201,3 +201,29 @@ def test_real_offload_releases_after_encoder_exception_and_can_retry(monkeypatch
     actual = _encode(encoder, "failure", device="cuda", cache=cache)
     assert torch.isfinite(actual).all()
     _assert_device(encoder, "cpu")
+
+
+@pytest.mark.parametrize("offloaded", [True, False])
+def test_inference_encode_device_follows_who_owns_placement(monkeypatch, offloaded):
+    """The training offloader moves the weights to the requested device; explicit deploy placement keeps its own."""
+    encoder = _Encoder()  # parameters on the CPU (pinned host views when offloaded)
+    if offloaded:
+        encoder._openwam_text_offload = object()
+    seen = []
+
+    def fake_encode_text(prompts, *, tokenizer, text_encoder, device, cache=None):
+        seen.append(torch.device(device))
+        return torch.zeros(len(prompts), 4, 8), torch.tensor([4])
+
+    monkeypatch.setattr(wan_encode, "encode_text", fake_encode_text)
+    model_device = torch.device("meta")  # stands in for the accelerator the model runs on
+    context, seq_lens = wan_encode.encode_text_for_inference(
+        "pick up the bowl",
+        vace_cache=None,
+        prompt_embed_cache=None,
+        tokenizer=_Tokenizer(),
+        text_encoder=encoder,
+        device=model_device,
+    )
+    assert seen == [model_device if offloaded else torch.device("cpu")]
+    assert context.device == model_device and seq_lens.device == model_device
