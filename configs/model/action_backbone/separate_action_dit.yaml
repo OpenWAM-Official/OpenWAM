@@ -4,6 +4,11 @@
 dim: 1024
 ffn_dim: 4096
 shift_action: 5.0   # flow-matching α-shift for the ACTION scheduler (train + deploy single source of truth)
+# Inference ODE solver for the action stream: "euler" (legacy default) or
+# "dpm_solver++" (DPM-Solver++ 2M, higher-order; same sigma grid, no retraining).
+# Forwarded to ActionScheduler.set_timesteps(..., solver=...) by the deploy
+# schedule layer; training is unaffected.
+action_solver: euler
 
 # Cosmos-Predict2.5 joint_cross_attn only: pin 16x64=1024 heads via
 #   +model.action_backbone.num_heads=16 +model.action_backbone.attn_head_dim=64
