@@ -22,11 +22,22 @@ Two denoising modes are supported:
   lag stream, with ``lead`` choosing which stream leads. Each stream
   rides its own ``alpha_shift`` grid (matching training), and
   ``alpha=1, offset=0`` reproduces ``sync`` bit-for-bit.
+
+Each stream may run its own step count (``video_steps`` / ``action_steps``,
+defaulting to the shared ``num_steps``). Every stream builds its own sigma
+grid at its own count; the paired schedule is the union of both streams'
+progress boundaries ``k / n_stream`` on ``[0, 1]``. At each boundary the
+stepping stream advances to its next grid sigma while the other holds its
+current value — a sigma plateau the joint loop's per-stream stepping gates
+already understand. Equal counts collapse to the legacy lockstep zip
+bit-for-bit, and the ``(0.0, 0.0)`` sentinel is preserved for any pair of
+counts.
 """
 
 from __future__ import annotations
 
 import math
+import operator
 from dataclasses import dataclass
 from typing import List, Tuple
 
@@ -62,6 +73,38 @@ def _finite_float(value, name: str) -> float:
     if not math.isfinite(value):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
     return value
+
+
+def _step_count(value, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    try:
+        count = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}") from exc
+    if count < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return count
+
+
+def resolve_step_counts(
+    num_steps: int,
+    video_steps: int = None,
+    action_steps: int = None,
+    *,
+    names: Tuple[str, str, str] = ("num_steps", "video_steps", "action_steps"),
+) -> Tuple[int, int]:
+    """Resolve per-stream step counts against the shared default.
+
+    ``None`` inherits ``num_steps``; every supplied count must be a positive
+    integer. ``names`` lets config callers report their own key names (e.g.
+    ``inference.video_denoise_steps``) in validation errors.
+    """
+    base_name, video_name, action_name = names
+    base = _step_count(num_steps, base_name)
+    nv = base if video_steps is None else _step_count(video_steps, video_name)
+    na = base if action_steps is None else _step_count(action_steps, action_name)
+    return nv, na
 
 
 def normalize_denoise_config(cfg=None, *, reset_inactive: bool = False) -> DenoiseConfig:
@@ -128,6 +171,35 @@ def denoise_async_is_noop(config: DenoiseConfig) -> bool:
     )
 
 
+def _merge_stream_grids(v_ts: List[float], a_ts: List[float]) -> Schedule:
+    """Pair two per-stream timestep grids on the union of their progress boundaries.
+
+    Stream ``x`` with ``n_x`` steps owns boundaries ``k / n_x``; at each
+    boundary it advances to its next grid value while the other stream holds
+    its current value. Boundary order is decided by integer cross-products
+    (no float progress arithmetic), so coincident boundaries advance both
+    streams together and equal counts reproduce the legacy lockstep zip
+    bit-for-bit. Once a stream exhausts its grid it rides 0.0; the final
+    pair is the ``(0.0, 0.0)`` sentinel.
+    """
+    n_v, n_a = len(v_ts), len(a_ts)
+    schedule = [(v_ts[0], a_ts[0])]
+    k = j = 0
+    while k < n_v or j < n_a:
+        if k == n_v:
+            j += 1
+        elif j == n_a:
+            k += 1
+        else:
+            lhs, rhs = (k + 1) * n_a, (j + 1) * n_v
+            if lhs <= rhs:
+                k += 1
+            if rhs <= lhs:
+                j += 1
+        schedule.append((v_ts[k] if k < n_v else 0.0, a_ts[j] if j < n_a else 0.0))
+    return schedule
+
+
 def schedule_sync(
     video_scheduler,
     action_scheduler,
@@ -135,8 +207,11 @@ def schedule_sync(
     shift: float = 5.0,
     *,
     shift_video: float = None,
+    video_steps: int = None,
+    action_steps: int = None,
+    action_solver: str = None,
 ) -> Schedule:
-    """Both streams advance in lockstep on their own timestep series.
+    """Both streams advance on their own timestep series, paired by progress.
 
     ``shift_video`` (when set, typically from ``arch.video_backbone.shift_video``)
     overrides the video scheduler's α-shift independently of the action
@@ -146,13 +221,23 @@ def schedule_sync(
     trained on independent ``(sigma_v, sigma_a)`` samples (independent
     randint per stream in ``compute_loss``), so any per-stream shift
     combination is in-distribution.
+
+    ``video_steps`` / ``action_steps`` (default: ``num_steps`` each) give the
+    streams independent step counts; the grids are paired by
+    :func:`_merge_stream_grids`. ``action_solver`` (when set) is forwarded to
+    ``action_scheduler.set_timesteps(..., solver=...)``; ``None`` leaves the
+    scheduler's own default untouched.
     """
+    nv, na = resolve_step_counts(num_steps, video_steps, action_steps)
     sv = shift if shift_video is None else shift_video
-    video_scheduler.set_timesteps(num_steps, shift=sv)
-    action_scheduler.set_timesteps(num_steps, shift=shift)
+    video_scheduler.set_timesteps(nv, shift=sv)
+    if action_solver is None:
+        action_scheduler.set_timesteps(na, shift=shift)
+    else:
+        action_scheduler.set_timesteps(na, shift=shift, solver=action_solver)
     v_ts = video_scheduler.timesteps.tolist()
     a_ts = action_scheduler.timesteps.tolist()
-    return [(v, a) for v, a in zip(v_ts, a_ts)] + [(0.0, 0.0)]
+    return _merge_stream_grids(v_ts, a_ts)
 
 
 def _alpha_shift(u, shift: float):
@@ -178,23 +263,31 @@ def schedule_variance_shift(
     offset: float = 0.0,
     shift_video: float = 5.0,
     shift_action: float = 5.0,
+    video_steps: int = None,
+    action_steps: int = None,
 ) -> Schedule:
     """Latent-Forcing-style ordered schedule: one stream denoises earlier.
 
-    Both streams share a global progress ``u = k / num_steps``. The **lead**
+    Each stream rides its own progress grid ``u = k / n_stream`` (both
+    streams start at ``u=0`` and finish at ``u=1`` together). The **lead**
     stream takes cleanness ``f_alpha(u) >= u`` (Latent Forcing arXiv:2602.11401
     Eq. 4) so it reaches "clean" earlier; the **lag** stream takes ``u``,
-    optionally delayed by ``offset``: cleanness stays 0 (sigma 1) until global
-    progress passes ``offset``, then advances linearly (the piecewise variant).
-    Each stream's sigma stays on the backbone's training grid via
-    ``alpha_shift(1 - cleanness, shift_stream)``.
+    optionally delayed by ``offset``: cleanness stays 0 (sigma 1) until the
+    lag stream's own progress passes ``offset``, then advances linearly (the
+    piecewise variant). Each stream's sigma stays on the backbone's training
+    grid via ``alpha_shift(1 - cleanness, shift_stream)``.
 
-    Computed in float32 on the schedulers' own base grid
-    (``linspace(1, 0, n+1)[:-1]``), with the lead curve applied as the
+    Computed in float32 on each stream's own base grid
+    (``linspace(1, 0, n_stream+1)[:-1]``), with the lead curve applied as the
     algebraically identical ``1 - f_alpha(1 - s) == f_{1/alpha}(s)`` -- exact
     at ``alpha=1`` in floating point -- and the ``offset == 0`` path leaving
     the lag grid untouched, so ``alpha=1, offset=0`` reproduces
-    ``schedule_sync`` bit-for-bit.
+    ``schedule_sync`` bit-for-bit for any pair of step counts.
+
+    With unequal counts the per-stream grids are paired by
+    :func:`_merge_stream_grids`: each stream keeps its own sigma between its
+    own boundaries, so the lead/lag ordering holds at matched progress while
+    a stream waiting for its next boundary holds its sigma.
 
     Sigma is monotonically decreasing and the schedule ends with the
     ``(0.0, 0.0)`` sentinel -- consumed by ``BaseWAMArchitecture.generate``
@@ -205,14 +298,16 @@ def schedule_variance_shift(
             ``num_train_timesteps`` attribute is read).
         action_scheduler: Action stream's scheduler (only its
             ``num_train_timesteps`` attribute is read).
-        num_steps: Number of denoising steps per stream.
+        num_steps: Shared default step count per stream.
         lead: Which stream denoises earlier -- ``"action"`` or ``"video"``.
         alpha: Lead-curve strength, must be ``>= 1`` (``>1`` leads;
             ``1`` = sync diagonal).
-        offset: Fraction of pre-shift progress to delay the lag stream's start;
+        offset: Fraction of the lag stream's own progress to delay its start;
             must satisfy ``0 <= offset < 1``.
         shift_video: alpha-shift for the video stream's sigma grid.
         shift_action: alpha-shift for the action stream's sigma grid.
+        video_steps: Video stream step count (default: ``num_steps``).
+        action_steps: Action stream step count (default: ``num_steps``).
     """
     options = normalize_denoise_config(
         {
@@ -225,30 +320,27 @@ def schedule_variance_shift(
     lead = options.lead_modality
     alpha = options.variance_shift_alpha
     offset = options.linear_offset
+    nv, na = resolve_step_counts(num_steps, video_steps, action_steps)
     num_train_v = float(getattr(video_scheduler, "num_train_timesteps", 1000))
     num_train_a = float(getattr(action_scheduler, "num_train_timesteps", 1000))
 
-    # s[k] = 1 - k/num_steps: the schedulers' float32 base sigma grid.
-    s = torch.linspace(1.0, 0.0, num_steps + 1)[:-1]
+    # s[k] = 1 - k/n_stream: each stream's float32 base sigma grid.
+    s_v = torch.linspace(1.0, 0.0, nv + 1)[:-1]
+    s_a = torch.linspace(1.0, 0.0, na + 1)[:-1]
     # Lead pre-shift sigma 1 - f_alpha(1-s) rewritten as f_{1/alpha}(s), which
     # leaves s bitwise untouched at alpha=1; the lag stream stays on s unless
     # delayed by offset below.
-    lead_sigma = _alpha_shift(s, 1.0 / alpha)
-    if offset > 0.0:
-        # lag cleanness = clamp((u - off)/(1 - off), 0, 1) in sigma form;
-        # the off == 0 passthrough keeps alpha=1 bitwise == sync.
-        lag_sigma = torch.clamp(s / (1.0 - offset), max=1.0)
-    else:
-        lag_sigma = s
     if lead == "video":
-        v_sigma, a_sigma = lead_sigma, lag_sigma
+        v_sigma = _alpha_shift(s_v, 1.0 / alpha)
+        a_sigma = torch.clamp(s_a / (1.0 - offset), max=1.0) if offset > 0.0 else s_a
     else:
-        v_sigma, a_sigma = lag_sigma, lead_sigma
+        a_sigma = _alpha_shift(s_a, 1.0 / alpha)
+        v_sigma = torch.clamp(s_v / (1.0 - offset), max=1.0) if offset > 0.0 else s_v
     # Each stream's sigma rides its own alpha-shift grid (matches training).
     v_ts = (_alpha_shift(v_sigma, shift_video) * num_train_v).tolist()
     a_ts = (_alpha_shift(a_sigma, shift_action) * num_train_a).tolist()
 
-    return [(v, a) for v, a in zip(v_ts, a_ts)] + [(0.0, 0.0)]
+    return _merge_stream_grids(v_ts, a_ts)
 
 
 def make_schedule(
@@ -262,6 +354,9 @@ def make_schedule(
     lead: str = "video",
     alpha: float = 1.0,
     offset: float = 0.0,
+    video_steps: int = None,
+    action_steps: int = None,
+    action_solver: str = None,
 ) -> Schedule:
     """Build the schedule for a synchronous or asynchronous denoising trajectory.
 
@@ -271,7 +366,7 @@ def make_schedule(
             ``architecture.video_scheduler``).
         action_scheduler: Action stream's scheduler (e.g.
             ``architecture.action_scheduler``).
-        num_steps: Denoising step count for both streams.
+        num_steps: Shared default denoising step count for both streams.
         shift: Global α-shift; used by the action scheduler always, and by
             the video scheduler when ``shift_video`` is ``None``.
         shift_video: Optional override of the video α-shift only. Typically
@@ -283,6 +378,15 @@ def make_schedule(
             ``1`` = diagonal = sync).
         offset: ``async`` only -- delay the lag stream's start
             (``0`` = pure curve; ``>0`` = piecewise offset).
+        video_steps: Video stream step count; ``None`` inherits ``num_steps``.
+        action_steps: Action stream step count; ``None`` inherits ``num_steps``.
+            Fewer action steps than video steps cuts action-DiT updates without
+            touching the video grid. Equal counts reproduce the shared-count
+            schedule bit-for-bit.
+        action_solver: ``sync`` only -- forwarded to
+            ``action_scheduler.set_timesteps(..., solver=...)``; ``None`` keeps
+            the scheduler's default. Rejected under ``async``: that schedule
+            builds its grids analytically and never consults the solver.
 
     ``mode="sync"`` ignores the three ``async`` arguments rather than
     rejecting them: this is the one call on the per-request path, so a
@@ -298,19 +402,36 @@ def make_schedule(
         },
         reset_inactive=True,
     )
+    if action_solver is not None:
+        if not isinstance(action_solver, str):
+            raise ValueError(f"action_solver must be a string or None, got {action_solver!r}")
+        if options.denoise_mode != "sync":
+            raise ValueError(
+                "action_solver requires denoise_mode='sync'; the async schedule builds its grids analytically"
+            )
+    nv, na = resolve_step_counts(num_steps, video_steps, action_steps)
     if options.denoise_mode == "sync":
         return schedule_sync(
-            video_scheduler, action_scheduler, num_steps=num_steps, shift=shift, shift_video=shift_video
+            video_scheduler,
+            action_scheduler,
+            num_steps=nv,
+            shift=shift,
+            shift_video=shift_video,
+            video_steps=nv,
+            action_steps=na,
+            action_solver=action_solver,
         )
     return schedule_variance_shift(
         video_scheduler,
         action_scheduler,
-        num_steps=num_steps,
+        num_steps=nv,
         lead=options.lead_modality,
         alpha=options.variance_shift_alpha,
         offset=options.linear_offset,
         shift_video=shift if shift_video is None else shift_video,
         shift_action=shift,
+        video_steps=nv,
+        action_steps=na,
     )
 
 
@@ -320,6 +441,7 @@ __all__ = [
     "VALID_DENOISE_MODES",
     "normalize_denoise_config",
     "denoise_async_is_noop",
+    "resolve_step_counts",
     "schedule_sync",
     "schedule_variance_shift",
     "make_schedule",

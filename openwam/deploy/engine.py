@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 import torch
 
-from openwam.deploy.denoise_schedule import make_schedule, normalize_denoise_config
+from openwam.deploy.denoise_schedule import make_schedule, normalize_denoise_config, resolve_step_counts
 from openwam.model.architectures.base import BaseWAMArchitecture
 
 logger = logging.getLogger(__name__)
@@ -111,6 +111,17 @@ class JointInferenceEngine(BaseInferenceEngine):
     ):
         super().__init__(cfg, architecture=architecture, action_backbone=action_backbone)
         normalize_denoise_config(getattr(cfg, "inference", None))
+        inf_cfg = getattr(cfg, "inference", None)
+        resolve_step_counts(
+            getattr(inf_cfg, "denoise_steps", 50),
+            getattr(inf_cfg, "video_denoise_steps", None),
+            getattr(inf_cfg, "action_denoise_steps", None),
+            names=("inference.denoise_steps", "inference.video_denoise_steps", "inference.action_denoise_steps"),
+        )
+        if getattr(inf_cfg, "action_solver", None) is not None and (
+            str(getattr(inf_cfg, "denoise_mode", "sync")).strip().lower() == "async"
+        ):
+            raise ValueError("inference.action_solver requires inference.denoise_mode='sync'")
 
         self._architecture_generate_accepts_extra_kwargs: Optional[bool] = None
         self._architecture_generate_kwarg_names: Optional[set[str]] = None
@@ -276,6 +287,14 @@ class JointInferenceEngine(BaseInferenceEngine):
                 - variance_shift_alpha (float, optional): "async" only; lead curve shift
                 - linear_offset (float, optional): "async" only; lag start delay
                 - denoise_steps (int, optional): override num denoising steps
+                  (shared default for both streams)
+                - video_denoise_steps (int, optional): video stream step count;
+                  defaults from cfg, then falls back to denoise_steps
+                - action_denoise_steps (int, optional): action stream step count;
+                  defaults from cfg, then falls back to denoise_steps. Fewer
+                  action steps than video steps cuts action-DiT updates.
+                - action_solver (str, optional): sync only; forwarded to the
+                  action scheduler's set_timesteps(solver=...)
 
         Returns:
             dict with ``video`` (list of PIL images or None) and ``actions`` (numpy array).
@@ -284,6 +303,9 @@ class JointInferenceEngine(BaseInferenceEngine):
 
         denoise_mode = conditions.get("denoise_mode", getattr(inf_cfg, "denoise_mode", "sync"))
         denoise_steps = conditions.get("denoise_steps", inf_cfg.denoise_steps)
+        video_steps = conditions.get("video_denoise_steps", getattr(inf_cfg, "video_denoise_steps", None))
+        action_steps = conditions.get("action_denoise_steps", getattr(inf_cfg, "action_denoise_steps", None))
+        action_solver = conditions.get("action_solver", getattr(inf_cfg, "action_solver", None))
         lead_modality = conditions.get("lead_modality", getattr(inf_cfg, "lead_modality", "video"))
         variance_shift_alpha = conditions.get("variance_shift_alpha", getattr(inf_cfg, "variance_shift_alpha", 1.0))
         linear_offset = conditions.get("linear_offset", getattr(inf_cfg, "linear_offset", 0.0))
@@ -315,6 +337,9 @@ class JointInferenceEngine(BaseInferenceEngine):
             lead=lead_modality,
             alpha=variance_shift_alpha,
             offset=linear_offset,
+            video_steps=video_steps,
+            action_steps=action_steps,
+            action_solver=action_solver,
         )
 
         # Reset dit cache for each generation
@@ -350,7 +375,7 @@ class JointInferenceEngine(BaseInferenceEngine):
                 "seed": conditions.get("seed", 42),
                 "tiled": conditions.get("tiled", True),
                 "input_video_latents": conditions.get("input_video_latents", None),
-                "num_inference_steps": denoise_steps,
+                "num_inference_steps": denoise_steps if video_steps is None else video_steps,
                 "shift": shift,
                 "dit_cache": self._dit_cache,
                 "decode_video": self._decode_video,
