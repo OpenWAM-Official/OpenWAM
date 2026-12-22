@@ -88,7 +88,7 @@ bash benchmarks/robocasa365/run_eval.sh \
 <details>
 <summary><b>Notes & troubleshooting</b></summary>
 
-- The server's ping must advertise representation `robocasa365` — the client hard-fails otherwise. The released checkpoint matches; your own must be trained on the robocasa365 conversion.
+- The server's ping must advertise representation `eef` (the checkpoint's `dataloader.action_mode`) — the client hard-fails otherwise. The released checkpoint matches; your own must be trained on the robocasa365 conversion.
 - Rollout horizons come from robocasa's official task registry at runtime; leave `max_steps_override: null` in `policy_config.yml` for benchmark runs.
 - Client defaults live in `benchmarks/robocasa365/policy_config.yml` (5 trials/task — smoke scale, see *Split and trials* above — and `pretrain` split). Splits: `pretrain` = training-distribution kitchens (layouts/styles 11-60), the leaderboard/multi-task protocol; `target` = the 10 held-out kitchens of the foundation-model (finetune) track; `all` = everything; pass the split as arg 2 / `--split` / `SPLIT=` to switch. CLI flags and `ROBOCASA365_PORT` / `ROBOCASA365_POLICY_HOST` override; `ROBOCASA365_POLICY_CONFIG` points at a custom file.
 - `multi_eval.sh` tasks: literal names, `target`/`all` (expands `target_tasks.txt`), or a file; per-task success rates aggregate into `<out>/summary_<split>.csv`.
