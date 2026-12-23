@@ -5,6 +5,7 @@ widening the IDM driver needs, since Cosmos3's per-layer keys carry the cached
 und (text) stream that has no matching query rows.
 """
 
+import copy
 import types
 
 import pytest
@@ -277,6 +278,30 @@ def test_idm_stage2_wiring_keeps_padded_und_keys_out():
     # otherwise the assertion above would pass vacuously.
     leaked = stage2(poison=True, gate_override=None)
     assert (clean - leaked).abs().max().item() > 1e-3, "poison is inert; the test cannot detect a leak"
+
+
+@pytest.mark.parametrize("mode", ["bidirectional", "first_frame_causal", "per_frame_causal"])
+def test_idm_stage1_matches_training_video_branch(monkeypatch, mode):
+    """Stage 1 must keep the v↔v sub-mask of the training loop, next to the und prefix gate."""
+    from openwam.model.architectures.dual_system.idm import DualSystemIDMArchitecture
+
+    driver = _idm_driver(_net())
+    vb = driver.vb
+    vb.video_attention_mask_mode = mode
+    torch.manual_seed(3)
+    noisy, _ = _b2_state_with_padding(vb.dit)
+    cond, stage1 = copy.copy(noisy), copy.copy(noisy)
+    stage1.extras = dict(noisy.extras)
+    cond.hidden_states = torch.randn_like(noisy.hidden_states)
+    astate = types.SimpleNamespace(payload=types.SimpleNamespace(x_action=torch.randn(2, 3, MINI["hidden_size"])))
+
+    # Only the pre-packed state differs from a full architecture: packing needs a tokenizer.
+    monkeypatch.setattr(vb, "prepare", lambda **_: stage1)
+    arch = types.SimpleNamespace(video_backbone=vb, _mot_driver=driver)
+    with torch.no_grad():
+        noisy, _, _ = driver.run_idm_training_loop(noisy, cond, astate)
+        pred = DualSystemIDMArchitecture._run_video_only_backbone(arch, {})
+        torch.testing.assert_close(pred, vb.finalize(noisy), rtol=1e-5, atol=1e-5)
 
 
 def _stage2_action_mask(driver, s_action, key_len, prefix_mask):
