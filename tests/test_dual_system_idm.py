@@ -9,6 +9,7 @@ Tests the IDM-specific features:
 
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -593,6 +594,78 @@ def test_idm_video_cache_matches_joint_loop():
     pred_cache = arch.action_backbone.extract_prediction(astate_cache)
 
     assert torch.allclose(pred_joint, pred_cache, atol=1e-5, rtol=1e-5)
+
+
+def _tiny_wan_idm(mode):
+    """IDM on a real (random, two-layer) Wan2.2-TI2V-style DiT."""
+    from types import SimpleNamespace
+
+    from openwam.model.architectures.dual_system.idm import DualSystemIDMArchitecture
+    from openwam.model.video_backbone.wan.models.dit import WanModel
+    from openwam.model.video_backbone.wan_backbone import Wan21
+
+    torch.manual_seed(0)
+    dit = WanModel(
+        dim=48,
+        in_dim=4,
+        ffn_dim=96,
+        out_dim=4,
+        text_dim=32,
+        freq_dim=32,
+        eps=1e-6,
+        patch_size=(1, 2, 2),
+        num_heads=4,
+        num_layers=2,
+        has_image_input=False,
+        seperated_timestep=True,
+        fuse_vae_embedding_in_latents=True,
+    )
+    cfg = {
+        "framework": "dual_system",
+        "variant": "idm",
+        "action_dim": 7,
+        "dim": 32,
+        "ffn_dim": 64,
+        "num_heads": 4,
+        "attn_head_dim": 12,
+        "video_dim": 48,
+        "text_dim": 32,
+        "bridge_layers": (0, 1),
+        "video_attention_mask_mode": mode,
+    }
+    arch = DualSystemIDMArchitecture(cfg)
+    arch.video_backbone = Wan21(SimpleNamespace(dit=dit))
+    arch.build_mot_driver()
+    return arch.eval()
+
+
+@pytest.mark.parametrize("mode", ["bidirectional", "first_frame_causal", "per_frame_causal"])
+def test_idm_video_only_forward_matches_training_video_branch(mode):
+    """Stage 1 must predict what the noisy-video branch was trained to predict.
+
+    In training that branch attends only to itself, through the v↔v sub-mask, so
+    neither the cond video nor the action may move it and a video-only forward on
+    the same input has to give the same prediction.
+    """
+    arch = _tiny_wan_idm(mode)
+    latents = torch.randn(1, 4, 3, 4, 4)
+    inputs = {
+        "latents": latents,
+        "first_frame_latents": latents[:, :, :1],
+        "fuse_vae_embedding_in_latents": True,
+        "timestep": torch.tensor([700.0]),
+        "context": torch.randn(1, 5, 32),
+        "context_mask": torch.ones(1, 5, dtype=torch.bool),
+    }
+    cond = {"cond_video_latents": torch.randn_like(latents), "cond_video_timestep": torch.zeros(1)}
+
+    with torch.no_grad():
+        trained, _ = arch(torch.randn(1, 6, 7), torch.tensor([300.0]), **cond, **inputs)
+        trained_video_only, _ = arch(None, None, **cond, **inputs)
+        stage1 = arch._run_video_only_backbone(dict(inputs))
+
+    torch.testing.assert_close(stage1, trained, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(trained_video_only, trained, rtol=1e-5, atol=1e-5)
 
 
 def test_idm_generate_forwards_the_prefix_gate_to_stage_two(monkeypatch):
