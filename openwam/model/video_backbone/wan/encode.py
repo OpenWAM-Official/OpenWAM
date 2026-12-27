@@ -290,7 +290,16 @@ def encode_text_for_inference(
         return vace_cache["context"], vace_cache["seq_lens"]
     if prompt_embed_cache is not None and prompt in prompt_embed_cache:
         return prompt_embed_cache[prompt]
-    context, seq_lens = encode_text([prompt], tokenizer=tokenizer, text_encoder=text_encoder, device=device)
+    # The text encoder may sit on another device than the model (deploy ``text_encoder_device``).
+    # When the training offloader owns its placement, the weights rest in host memory between
+    # misses and ``offload.acquire(device)`` brings them to the requested device.
+    param = next(text_encoder.parameters(), None) if isinstance(text_encoder, torch.nn.Module) else None
+    if param is None or getattr(text_encoder, "_openwam_text_offload", None) is not None:
+        encoder_device = device
+    else:
+        encoder_device = param.device
+    context, seq_lens = encode_text([prompt], tokenizer=tokenizer, text_encoder=text_encoder, device=encoder_device)
+    context, seq_lens = context.to(device), seq_lens.to(device)
     if prompt_embed_cache is not None:
         prompt_embed_cache[prompt] = (context, seq_lens)
     return context, seq_lens
