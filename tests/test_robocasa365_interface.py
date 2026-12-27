@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation
 
 from benchmarks.robocasa365 import openwam2robocasa365_interface as adapter
 from benchmarks.utils import transport
-from openwam.deploy.model_loader import repr_contract_from_cfg
+from openwam.deploy.model_loader import _build_normalizer, repr_contract_from_cfg
 
 _DATALOADER_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "dataloader" / "robocasa365.yaml"
 
@@ -32,12 +32,13 @@ def _obs(*, eef_position=(0.1, -0.2, 0.4), eef_quat=(0, 0, 0, 1)) -> dict:
 
 
 class _Client:
-    def __init__(self, action, *, representation="eef"):
+    def __init__(self, action, *, representation="eef", **metadata):
         self.action = action
         self.representation = representation
+        self.metadata = metadata
 
     def ping(self):
-        return {"type": transport.PONG, "representation": self.representation}
+        return {"type": transport.PONG, "representation": self.representation, **self.metadata}
 
     def reset(self):
         return {"type": transport.RESET_ACK}
@@ -90,6 +91,39 @@ def test_representation_handshake_rejects_wrong_contract():
 def test_representation_handshake_accepts_shipped_training_config():
     """A checkpoint trained with the repo's RoboCasa365 config must pass its own eval client."""
     training_cfg = OmegaConf.create({"dataloader": OmegaConf.load(_DATALOADER_CONFIG)})
-    advertised = repr_contract_from_cfg(training_cfg)["representation"]
+    adapter.OpenWAMRoboCasa365Policy(_client=_Client(_action15(), **repr_contract_from_cfg(training_cfg)))
 
-    adapter.OpenWAMRoboCasa365Policy(_client=_Client(_action15(), representation=advertised))
+
+def test_legacy_native_delta_checkpoint_keeps_its_stats_keys(tmp_path):
+    dl = OmegaConf.load(_DATALOADER_CONFIG)
+    dl.action_mode = "robocasa365"
+    cfg = OmegaConf.create({"dataloader": dl})
+    schema = "robocasa365_compact_native_delta_eef_v1"
+
+    def stats(dim):
+        return {"min": -np.ones(dim), "max": np.ones(dim), "mean": np.zeros(dim), "representation": schema}
+
+    np.save(
+        tmp_path / "normalization_stats.npy",
+        {"robocasa365": stats(15), "robocasa365_state": stats(19)},
+    )
+    normalizer = _build_normalizer(cfg, str(tmp_path))
+    contract = repr_contract_from_cfg(cfg, normalizer=normalizer)
+    assert contract["representation"] == "robocasa365"
+    policy = adapter.OpenWAMRoboCasa365Policy(_client=_Client(_action15(), **contract))
+    result = policy.act(_obs(), "prompt")
+    np.testing.assert_allclose(result["action.end_effector_position"], [0.5, -0.25, 0.1], atol=2e-6)
+
+
+@pytest.mark.parametrize(
+    "contract",
+    [
+        {"representation": "robocasa365"},
+        {"representation": "robocasa365", "action_representation": "robocasa365_compact_absolute_eef_v1"},
+        {"representation": "eef", "dataloader_type": "libero"},
+        {"representation": "eef", "action_representation": "robocasa365_compact_absolute_eef_v1"},
+    ],
+)
+def test_handshake_rejects_ambiguous_or_incompatible_actions(contract):
+    with pytest.raises(RuntimeError, match="representation mismatch"):
+        adapter.OpenWAMRoboCasa365Policy(_client=_Client(_action15(), **contract))

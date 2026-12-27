@@ -215,7 +215,8 @@ def load_from_checkpoint_dir(
     architecture.eval()
 
     # 6. Attach the action normalizer built from saved normalization_stats.npy + config.
-    architecture.attach_normalizer(_build_normalizer(cfg, ckpt_dir))
+    normalizer = _build_normalizer(cfg, ckpt_dir)
+    architecture.attach_normalizer(normalizer)
 
     # 7. Binary command dims for the final legality projection at WAMPolicy.predict_action.
     # Authoritative source is the CKPT's dataloader config, never the deploy yaml: the training data
@@ -228,26 +229,30 @@ def load_from_checkpoint_dir(
     # stray dataloader.* keys can never make the PONG advertise values the architecture isn't
     # actually using (normalizer stats selection, binary dims, torso masking all derive from the
     # training cfg at this point).
-    architecture.repr_contract = repr_contract_from_cfg(cfg)
+    architecture.repr_contract = repr_contract_from_cfg(cfg, normalizer=normalizer)
 
     logger.info("Model loaded successfully on %s", device)
     return cfg, architecture
 
 
-def repr_contract_from_cfg(cfg: DictConfig) -> dict:
+def repr_contract_from_cfg(cfg: DictConfig, *, normalizer=None) -> dict:
     """Checkpoint representation fields that an eval client must match.
 
-    Optional legacy markers are advertised only when the training config
-    actually contains them.  Compact RoboCasa365 now defines gripper and mode
-    semantics as part of its representation and performs both projections in
-    the evaluation bridge, so its checkpoint contract needs only the
-    representation name.
+    Several benchmarks share the same action mode. Older RoboCasa365 checkpoints
+    also share a mode across absolute and delta commands. Preserve the mode used
+    for stats lookup and advertise the training dataset and action schema when known.
     """
     dims = OmegaConf.select(cfg, "dataloader.binary_action_dims", default=None)
     gripper_convention = OmegaConf.select(cfg, "dataloader.gripper_convention", default=None)
     contract = {
         "representation": str(OmegaConf.select(cfg, "dataloader.action_mode", default="joint")),
     }
+    dataset = OmegaConf.select(cfg, "dataloader.type")
+    if dataset:
+        contract["dataloader_type"] = str(dataset)
+    schema = getattr(normalizer, "stats", {}).get("representation")
+    if isinstance(schema, str):
+        contract["action_representation"] = schema
     if dims:
         contract["binary_action_dims"] = [int(d) for d in dims]
     if gripper_convention is not None:

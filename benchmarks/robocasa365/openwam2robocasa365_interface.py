@@ -47,6 +47,7 @@ ACTION_DIM = 12
 POLICY_ACTION_DIM = 15
 STATE_DIM = 19
 REPRESENTATION = "eef"
+NATIVE_DELTA_SCHEMA = "robocasa365_compact_native_delta_eef_v1"
 DEFAULT_HEAD_CAMERA_KEY = "video.robot0_agentview_left"
 DEFAULT_LEFT_WRIST_CAMERA_KEY = "video.robot0_eye_in_hand"
 DEFAULT_RIGHT_CAMERA_KEY = "video.robot0_agentview_right"
@@ -276,9 +277,24 @@ class OpenWAMRoboCasa365Policy:
         pong = self._client.ping()
         if pong.get("type") != transport.PONG:
             raise RuntimeError(f"OpenWAM server ping returned unexpected response: {pong}")
-        if pong.get("representation") != REPRESENTATION:
+        mode = pong.get("representation")
+        dataset = pong.get("dataloader_type")
+        schema = pong.get("action_representation")
+        # Old servers report only the mode. The legacy name covered both
+        # absolute poses and native deltas with identical state/action widths.
+        if mode == "robocasa365" and schema is None:
             raise RuntimeError(
-                f"representation mismatch: eval requires {REPRESENTATION!r}, server advertises {pong.get('representation')!r}"
+                "representation mismatch: ambiguous legacy 'robocasa365' checkpoint. "
+                "Use an updated server with the checkpoint's native-delta normalization stats."
+            )
+        if (
+            mode not in (REPRESENTATION, "robocasa365")
+            or dataset not in (None, "robocasa365")
+            or schema not in (None, NATIVE_DELTA_SCHEMA)
+        ):
+            raise RuntimeError(
+                f"representation mismatch: RoboCasa365 requires native EEF deltas, "
+                f"server advertises mode={mode!r}, dataset={dataset!r}, schema={schema!r}"
             )
         print(
             f"[OpenWAMRoboCasa365Policy] state_dim={self._state_dim} "
