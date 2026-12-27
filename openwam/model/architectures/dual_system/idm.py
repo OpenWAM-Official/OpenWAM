@@ -14,7 +14,7 @@ A teacher-forcing attention mask ensures:
   - all other cross-branch paths are blocked
 
 **Inference**: two sequential stages:
-  Stage 1 — denoise video independently (standard video DiT loop)
+  Stage 1 — denoise video independently (video DiT loop with the v2v sub-mask)
   Stage 2 — freeze denoised video as condition, denoise action with KV cache
 """
 
@@ -165,6 +165,24 @@ class IDMMoTDriver(DualSystemMoTDriver):
             video_tokens_per_frame=video_tokens_per_frame,
             device=device,
         )
+
+    def run_video_only_loop(self, vstate):
+        """Run the video branch alone, under the v↔v mask of the training loop.
+
+        ``run_block`` attends bidirectionally unless it finds a mask in
+        ``extras``, so the mask has to be attached here for the video to see the
+        same tokens as the noisy branch of :meth:`run_idm_training_loop`.
+        """
+        if self.vb.video_attention_mask_mode != "bidirectional":
+            video_tokens_per_frame = self._video_tokens_per_frame(vstate)
+            vstate.extras["shared_attention_mask"] = self._build_video_only_attention_mask(
+                video_seq_len=int(vstate.grid_frames) * video_tokens_per_frame,
+                video_tokens_per_frame=video_tokens_per_frame,
+                device=vstate.hidden_states.device,
+            )
+        for block_id in range(self.num_layers):
+            vstate = self.vb.run_block(block_id, vstate)
+        return vstate
 
     @torch.no_grad()
     def prefill_video_cache(self, vstate):
@@ -737,10 +755,8 @@ class DualSystemIDMArchitecture(BaseWAMArchitecture):
             # signal for the action loss; when that loss is disabled the
             # cond forward is dead work. Safe to skip if a future caller
             # actually runs lambda_action==0 (OpenWAM training does not today).
-            for block_id in range(vb.num_layers):
-                vstate_noisy = vb.run_block(block_id, vstate_noisy)
-            for block_id in range(vb.num_layers):
-                vstate_cond = vb.run_block(block_id, vstate_cond)
+            vstate_noisy = driver.run_video_only_loop(vstate_noisy)
+            vstate_cond = driver.run_video_only_loop(vstate_cond)
             action_noise_pred = None
 
         video_noise_pred = vb.finalize(vstate_noisy)
@@ -769,9 +785,10 @@ class DualSystemIDMArchitecture(BaseWAMArchitecture):
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
             **pipeline_inputs,
         )
-        for block_id in range(vb.num_layers):
-            vstate = vb.run_block(block_id, vstate)
-        return vb.finalize(vstate)
+        driver = self._mot_driver
+        if driver is None:
+            driver = self.build_mot_driver()
+        return vb.finalize(driver.run_video_only_loop(vstate))
 
     # ------------------------------------------------------------------
     # Training: IDM compute_loss with 3 branches

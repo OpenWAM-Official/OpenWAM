@@ -11,12 +11,14 @@ suite) to validate:
   (``T·H·W``), not ``hidden_states.shape[1]`` (``T``);
 * the 3-branch ``run_idm_training_loop`` runs end-to-end on the 5D state;
 * the teacher-forcing mask is token-granular (action↔cond, not action↔noisy);
+* train (3-branch) and deploy (Stage-1 video-only) video predictions match;
 * train (3-branch) and deploy (Stage-2 frozen-video KV cache) action
   predictions match — the FastWAM-IDM core invariant, on Cosmos.
 """
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from tests.test_cosmos_predict25_joint_self_attn import _build_rich_wrapper
@@ -208,6 +210,41 @@ def test_idm_training_loop_runs_and_preserves_5d_state():
     assert vstate_noisy.hidden_states.shape == (1, 2, 2, 2, 16)  # 5D preserved
     assert torch.isfinite(vstate_noisy.hidden_states).all()
     assert torch.isfinite(pred).all()
+
+
+# ----------------------------------------------------------------------
+# train (3-branch) ↔ deploy (Stage-1 video-only denoising) consistency
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["bidirectional", "first_frame_causal", "per_frame_causal"])
+def test_idm_train_video_matches_deploy_stage1_cosmos(mode):
+    """Stage 1 must run under the v↔v sub-mask the noisy branch was trained with."""
+    torch.manual_seed(0)
+    arch, backbone = _make_cosmos_idm()
+    arch.eval()
+    backbone.video_attention_mask_mode = mode
+    timestep = torch.tensor([0.7])
+
+    noisy = _prep(backbone, timestep=timestep, force_per_token_t_mod=True, seed=6)
+    cond = _prep(backbone, timestep=torch.zeros(1), force_per_token_t_mod=True, seed=5)
+    astate = arch.action_backbone.prepare_state(
+        torch.randn(1, 3, arch.action_backbone.action_dim),
+        torch.tensor([0.5]),
+        context=torch.randn(1, 4, 12),
+        context_mask=torch.ones(1, 4, dtype=torch.bool),
+    )
+    noisy, _, _ = arch._mot_driver.run_idm_training_loop(noisy, cond, astate)
+
+    g = torch.Generator().manual_seed(6)  # the inputs ``_prep(seed=6)`` draws
+    stage1 = arch._run_video_only_backbone(
+        {
+            "input_latents": torch.randn(1, 16, 2, 4, 4, generator=g),
+            "context": torch.randn(1, 4, 12, generator=g),
+            "timestep": timestep,
+        }
+    )
+    torch.testing.assert_close(stage1, backbone.finalize(noisy), rtol=1e-5, atol=1e-5)
 
 
 # ----------------------------------------------------------------------

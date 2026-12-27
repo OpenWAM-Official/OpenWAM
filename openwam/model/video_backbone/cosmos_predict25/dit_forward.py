@@ -19,6 +19,7 @@ BlockLoopState contract (Cosmos-specific; field names follow ``base.py``):
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, Optional
 
 import torch
@@ -137,8 +138,26 @@ def prepare_block_loop(
     )
 
 
+def _masked_block_forward(
+    block: Any, x_B_T_H_W_D: Tensor, emb_B_T_D: Tensor, context: Tensor, *, attn_mask: Tensor, **block_kwargs
+) -> Tensor:
+    """``block(...)`` with a video↔video self-attention mask, which the upstream forward does not accept."""
+    from openwam.model.video_backbone.cosmos_predict25.block_split import post_self_attn, pre_self_attn
+    from openwam.model.video_backbone.wan.shared.core.attention.attention import torch_sdpa
+
+    q, k, v, post_state = pre_self_attn(block, x_B_T_H_W_D, emb_B_T_D, **block_kwargs)
+    pattern = "b s (n d)"
+    attn_out = torch_sdpa(
+        q, k, v, pattern, pattern, pattern, pattern, dims={"n": block.self_attn.n_heads}, attn_mask=attn_mask
+    )
+    return post_self_attn(attn_out, context, post_state)
+
+
 def run_block(net: Any, block_id: int, state: BlockLoopState) -> BlockLoopState:
     block = net.blocks[block_id]
+    attn_mask = state.extras.get("shared_attention_mask")
+    if attn_mask is not None:
+        block = partial(_masked_block_forward, block, attn_mask=attn_mask)
     # Wrap the block in the shared activation-checkpoint helper (mirrors
     # ``wan_backbone.run_block``). When both flags are False this is a plain
     # ``block(*args, **kwargs)``, so the non-checkpointed path is byte-identical;
